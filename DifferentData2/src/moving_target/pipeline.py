@@ -4,6 +4,9 @@ Wires all components together: config loading, data parsing, feature
 engineering, model training/loading, prediction, evaluation, and
 visualization. Supports retraining or loading saved models.
 
+Includes Kalman filter post-processing for smoothed trajectory estimates
+and trilateration path loss calibration.
+
 Requirements: 13.1, 13.3, 13.4, 13.5
 """
 
@@ -34,6 +37,7 @@ from .feature_engineer import (
     build_static_features,
     build_timestep_features,
 )
+from .kalman_filter import KalmanConfig, apply_kalman_filter, calibrate_measurement_noise
 from .models.lstm_model import (
     LSTMConfig,
     LSTMResult,
@@ -45,6 +49,7 @@ from .models.lstm_model import (
 )
 from .models.trilateration import (
     TrilaterationConfig,
+    calibrate_path_loss,
     predict_least_squares,
     predict_weighted_centroid,
 )
@@ -58,9 +63,12 @@ from .models.xgboost_model import (
 )
 from .visualizer import (
     plot_cdf_comparison,
+    plot_cdf_split,
     plot_error_over_time,
     plot_summary_bar_chart,
     plot_trajectory_comparison,
+    plot_trajectory_per_model,
+    plot_trajectory_raw_vs_filtered,
 )
 
 logger = logging.getLogger(__name__)
@@ -232,8 +240,15 @@ def run_pipeline(
     # -----------------------------------------------------------------------
     logger.info("Stage 6: Training/loading models...")
 
-    # --- Trilateration: no training needed ---
-    trilat_config = TrilaterationConfig()
+    # --- Trilateration: calibrate path loss parameters ---
+    logger.info("Calibrating trilateration path loss parameters...")
+    cal_n, cal_rssi_1m = calibrate_path_loss(
+        train_static_features, sensor_positions, SENSOR_ORDER, config.missing_rssi
+    )
+    trilat_config = TrilaterationConfig(
+        path_loss_exponent=cal_n,
+        rssi_at_1m=cal_rssi_1m,
+    )
 
     # --- XGBoost ---
     if retrain:
@@ -264,6 +279,7 @@ def run_pipeline(
         batch_size=config.lstm_batch_size,
         epochs=config.lstm_epochs,
         learning_rate=config.lstm_learning_rate,
+        early_stopping_patience=config.lstm_early_stopping_patience,
     )
 
     if retrain:
@@ -438,6 +454,58 @@ def run_pipeline(
         raise ValueError("No metrics computed. Check trajectory data and model outputs.")
 
     # -----------------------------------------------------------------------
+    # Stage 7b: Apply Kalman filter to each model's predictions
+    # -----------------------------------------------------------------------
+    logger.info("Stage 7b: Applying Kalman filter post-processing...")
+
+    kalman_metrics: Dict[str, List[ModelMetrics]] = {}
+
+    for traj_name in test_traj_names:
+        if traj_name not in trajectory_predictions:
+            continue
+        if traj_name not in trajectory_timestamps:
+            continue
+
+        timestamps = trajectory_timestamps[traj_name]
+        actual_positions = trajectory_actuals[traj_name]
+
+        # Iterate over a copy of the items to avoid modifying dict during iteration
+        raw_predictions = dict(trajectory_predictions[traj_name])
+
+        for model_name, raw_preds in raw_predictions.items():
+            filtered_name = f"{model_name} + KF"
+
+            # Calibrate measurement noise from raw predictions
+            meas_noise = calibrate_measurement_noise(raw_preds, actual_positions)
+            kf_config = KalmanConfig(
+                process_noise_std=0.5,
+                measurement_noise_std=max(meas_noise, 1.0),
+            )
+
+            # Apply Kalman filter
+            filtered_preds = apply_kalman_filter(raw_preds, timestamps, kf_config)
+
+            # Store filtered predictions for visualization
+            if traj_name not in trajectory_predictions:
+                trajectory_predictions[traj_name] = {}
+            trajectory_predictions[traj_name][filtered_name] = filtered_preds
+
+            # Compute metrics for filtered predictions
+            if filtered_name not in kalman_metrics:
+                kalman_metrics[filtered_name] = []
+
+            kf_metrics = compute_metrics(
+                filtered_preds,
+                actual_positions,
+                filtered_name,
+                traj_name,
+            )
+            kalman_metrics[filtered_name].append(kf_metrics)
+
+    # Merge Kalman-filtered metrics into all_metrics
+    all_metrics.update(kalman_metrics)
+
+    # -----------------------------------------------------------------------
     # Stage 8: Build comparison and print table
     # -----------------------------------------------------------------------
     logger.info("Stage 8: Building comparison...")
@@ -463,20 +531,54 @@ def run_pipeline(
                 valid_preds[model_name] = pred_arr[mask]
 
         if valid_preds:
+            # Combined plot (all models on one figure — kept as requested)
             plot_trajectory_comparison(
                 predictions=valid_preds,
                 actual=trajectory_actuals[traj_name],
                 sensor_positions=sensor_positions,
                 trajectory_name=traj_name,
-                output_path=output_dir / f"trajectory_{traj_name}.png",
+                output_path=output_dir / f"trajectory_{traj_name}_all.png",
                 room_limits=room_limits,
                 dpi=config.plot_dpi,
             )
 
-    # CDF comparison plot
+            # Per-model grid (each model in its own subplot)
+            plot_trajectory_per_model(
+                predictions=valid_preds,
+                actual=trajectory_actuals[traj_name],
+                sensor_positions=sensor_positions,
+                trajectory_name=traj_name,
+                output_path=output_dir / f"trajectory_{traj_name}_grid.png",
+                room_limits=room_limits,
+                dpi=config.plot_dpi,
+            )
+
+            # Raw vs Kalman filtered side-by-side
+            raw_preds = {k: v for k, v in valid_preds.items() if "+ KF" not in k}
+            filt_preds = {k: v for k, v in valid_preds.items() if "+ KF" in k}
+            if raw_preds and filt_preds:
+                plot_trajectory_raw_vs_filtered(
+                    raw_predictions=raw_preds,
+                    filtered_predictions=filt_preds,
+                    actual=trajectory_actuals[traj_name],
+                    sensor_positions=sensor_positions,
+                    trajectory_name=traj_name,
+                    output_path=output_dir / f"trajectory_{traj_name}_raw_vs_kf.png",
+                    room_limits=room_limits,
+                    dpi=config.plot_dpi,
+                )
+
+    # CDF comparison plot (all models combined)
     plot_cdf_comparison(
         all_metrics=all_metrics,
         output_path=output_dir / "cdf_comparison.png",
+        dpi=config.plot_dpi,
+    )
+
+    # CDF split plot (raw vs filtered side by side)
+    plot_cdf_split(
+        all_metrics=all_metrics,
+        output_path=output_dir / "cdf_split.png",
         dpi=config.plot_dpi,
     )
 

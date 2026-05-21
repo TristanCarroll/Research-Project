@@ -42,16 +42,17 @@ class PipelineConfig:
     room: RoomParams
     beacon_mac: str = "e78f135624ce"
     missing_rssi: float = -100.0
-    time_window_sec: float = 0.5
-    lstm_sequence_length: int = 10
-    xgb_n_estimators: int = 200
-    xgb_max_depth: int = 6
-    xgb_learning_rate: float = 0.1
-    lstm_hidden_size: int = 64
+    time_window_sec: float = 0.45
+    lstm_sequence_length: int = 15
+    xgb_n_estimators: int = 500
+    xgb_max_depth: int = 8
+    xgb_learning_rate: float = 0.05
+    lstm_hidden_size: int = 128
     lstm_num_layers: int = 2
-    lstm_epochs: int = 100
+    lstm_epochs: int = 300
     lstm_batch_size: int = 32
     lstm_learning_rate: float = 0.001
+    lstm_early_stopping_patience: int = 20
     plot_dpi: int = 150
 
 
